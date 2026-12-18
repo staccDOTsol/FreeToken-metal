@@ -55,6 +55,8 @@ from openai.types.responses.response_usage import (
 )
 from pydantic import BaseModel, ConfigDict
 
+from ftmetal.effort import ACCEPTED_EFFORTS
+
 from .generation import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     KEEPALIVE,
@@ -70,11 +72,14 @@ from .generation import (
     ToolCallStart,
     generate_events,
     generate_full,
+    model_id_known,
     render_messages,
     resolve_sampling,
+    served_model_name,
     split_tool_lists,
     submit_generation,
     timings_block,
+    unsupported_effort,
     with_keepalive,
 )
 from .request_logger import log_request
@@ -135,6 +140,12 @@ def register_responses_routes(
                 "previous_response_id is not supported (stateless server); "
                 "resend full context in 'input'",
             )
+        if not model_id_known(state, req.model):
+            return _error_response(
+                404,
+                f"model {req.model!r} not found; the served model is {served_model_name(state)!r}",
+                "model_not_found",
+            )
         return await handle_responses(req, request, state, get_model_sampling())
 
     @app.get("/v1/responses/{response_id}")
@@ -156,6 +167,22 @@ async def handle_responses(
     created = int(time.time())
     if req.max_output_tokens is not None and req.max_output_tokens < 1:
         return _error_response(400, "max_output_tokens must be a positive integer")
+    effort = req.reasoning.get("effort") if isinstance(req.reasoning, dict) else None
+    if isinstance(effort, str):
+        effort = effort.strip().lower()
+        if effort and effort not in ACCEPTED_EFFORTS:
+            return _error_response(
+                400,
+                f"reasoning.effort must be one of {', '.join(ACCEPTED_EFFORTS)}; got {effort!r}",
+                "unsupported_reasoning_effort",
+            )
+        if effort and await unsupported_effort(state, effort):
+            return _error_response(
+                400,
+                f"reasoning.effort {effort!r} is not supported by the served checkpoint "
+                f"({served_model_name(state)!r}); omit it or use one of its thinking controls",
+                "unsupported_reasoning_effort",
+            )
     default_max = getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
     try:
         spec = convert_responses_to_genspec(
@@ -487,7 +514,7 @@ def build_responses_response(
         usage=_usage(
             result.prompt_tokens,
             result.completion_tokens,
-            result.cached_tokens if cache_report else 0,
+            result.cached_tokens,
         ),
         incomplete_reason="max_output_tokens" if truncated else None,
         timings=timings_block(state, result.timings),
@@ -529,7 +556,8 @@ def _response_obj(
 
 def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> ResponseUsage:
     # input_tokens stays inclusive of the cached prefix (OpenAI semantics);
-    # cached_tokens is nonzero only under --enable-cache-report.
+    # cached_tokens is reported whenever there is a prefix-cache hit
+    # (--enable-cache-report remains accepted for CLI back-compat).
     return ResponseUsage(
         input_tokens=prompt_tokens,
         output_tokens=completion_tokens,
@@ -876,7 +904,7 @@ async def responses_stream_generator(
             elif isinstance(ev, GenDone):
                 finish_reason = ev.finish_reason
                 usage_pt, usage_ct = ev.prompt_tokens, ev.completion_tokens
-                usage_cached = ev.cached_tokens if cache_report else 0
+                usage_cached = ev.cached_tokens
                 final_timings = timings_block(state, ev.timings)
                 for f in close_current():
                     yield f

@@ -47,8 +47,10 @@ from .generation import (
     count_prompt_tokens,
     generate_events,
     generate_full,
+    model_id_known,
     render_messages,
     resolve_sampling,
+    served_model_name,
     split_tool_lists,
     submit_generation,
     with_keepalive,
@@ -92,12 +94,17 @@ def register_anthropic_routes(
                 "model is still loading" if mstate == "loading" else "cache rebuild in progress"
             )
             return _anthropic_error_response(503, "overloaded_error", detail)
+        if (bad_model := _unknown_model_response(req.model, state)) is not None:
+            return bad_model
         return await handle_anthropic_messages(req, request, state, get_model_sampling())
 
     @app.post("/v1/messages/count_tokens")
     async def v1_messages_count_tokens(req: AnthropicCountTokensRequest, request: Request):
         log_request("/v1/messages/count_tokens", req, request)
-        return await handle_anthropic_count_tokens(req, get_state())
+        state = get_state()
+        if (bad_model := _unknown_model_response(req.model, state)) is not None:
+            return bad_model
+        return await handle_anthropic_count_tokens(req, state)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):
@@ -429,12 +436,13 @@ def anthropic_full_response(
 
 
 def _anthropic_usage(
-    prompt_tokens: int, completion_tokens: int, cached_tokens: int, cache_report: bool
+    prompt_tokens: int, completion_tokens: int, cached_tokens: int, cache_report: bool = False
 ) -> AnthropicUsage:
-    """Anthropic billing semantics under --enable-cache-report: input_tokens EXCLUDES
-    the cached prefix and cache_read_input_tokens carries it (absent when 0, matching
-    sglang). With the flag off, input_tokens is the full prompt length."""
-    cached = cached_tokens if cache_report else 0
+    """Anthropic billing semantics: input_tokens EXCLUDES the cached prefix and
+    cache_read_input_tokens carries it (absent when 0, matching sglang). Reported by
+    default when there is a prefix-cache hit; --enable-cache-report stays accepted for
+    CLI back-compat (it used to gate this split)."""
+    cached = cached_tokens
     return AnthropicUsage(
         input_tokens=max(prompt_tokens - cached, 0),
         output_tokens=completion_tokens,
@@ -684,6 +692,17 @@ def _parse_json_args(arguments: Any) -> dict[str, Any]:
         except json.JSONDecodeError:
             return {}
     return {}
+
+
+def _unknown_model_response(model: str, state: Any) -> JSONResponse | None:
+    if model_id_known(state, model):
+        return None
+    served = served_model_name(state)
+    return _anthropic_error_response(
+        404,
+        "not_found_error",
+        f"model: {model!r} not found; the served model is {served!r}",
+    )
 
 
 def _validation_error_message(exc: RequestValidationError) -> str:

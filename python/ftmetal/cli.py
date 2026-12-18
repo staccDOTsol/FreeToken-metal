@@ -19,8 +19,10 @@ import dataclasses
 import http.client
 import json
 import logging
+import queue
 import readline  # noqa: F401 - importing it gives input() line editing and history
 import sys
+import threading
 import time
 import urllib.parse
 from collections.abc import Iterator
@@ -53,6 +55,8 @@ from ftmetal.version import __version__
 DEFAULT_SERVER_URL = "http://127.0.0.1:1919"
 # A turn's first token waits for the prefill of the whole conversation.
 CHAT_READ_TIMEOUT = 900.0
+# Shell replies are bounded so a degenerate model loop cannot run unbounded; --max-tokens overrides.
+DEFAULT_SHELL_MAX_TOKENS = 512
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 DIM = "\033[2m"
 RESET = "\033[0m"
@@ -151,7 +155,11 @@ def stream_chat(
 
 
 def run_turn(
-    server_url: str, request: ChatCompletionRequest, api_key: str | None, style: bool
+    server_url: str,
+    request: ChatCompletionRequest,
+    api_key: str | None,
+    style: bool,
+    stop_event: threading.Event | None = None,
 ) -> str | None:
     """Stream one reply to the terminal; returns the content shown, None if the turn failed."""
     dim, reset = (DIM, RESET) if style else ("", "")
@@ -160,7 +168,12 @@ def run_turn(
     started = time.perf_counter()
     first_token_at: float | None = None
     try:
-        for chunk in stream_chat(server_url, request, api_key):
+        chunks = stream_chat(server_url, request, api_key)
+        for chunk in chunks:
+            if stop_event is not None and stop_event.is_set():
+                chunks.close()
+                print(f"\n{dim}(cancelled){reset}")
+                break
             if chunk.usage is not None:
                 decode_seconds = time.perf_counter() - (first_token_at or started)
                 rate = chunk.usage.completion_tokens / max(decode_seconds, 1e-9)
@@ -209,7 +222,15 @@ def run_shell(argv: list[str]) -> int:
         default=read_env("API_KEY"),
         help="API key of a server started with --api-key (default: $FTMETAL_API_KEY)",
     )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_SHELL_MAX_TOKENS,
+        help=f"maximum reply tokens per turn (default: {DEFAULT_SHELL_MAX_TOKENS})",
+    )
     args = parser.parse_args(argv)
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be at least 1")
     server_url, api_key = args.server, args.api_key or None
     try:
         model_id = served_model_id(server_url, api_key)
@@ -219,15 +240,43 @@ def run_shell(argv: list[str]) -> int:
     print(f"ftm shell -> {model_id} @ {server_url}  (/help for commands)")
     history: list[Message] = []
     thinking = True
+    interactive = sys.stdin.isatty()
+    pending: queue.Queue[str | None] | None = None
+    stop_event: threading.Event | None = None
+    if not interactive:
+        # Piped stdin: read it on a thread so a following /exit can cancel an in-flight turn
+        # instead of waiting for the model to finish its reply.
+        pending = queue.Queue()
+        stop_event = threading.Event()
+
+        def _read_stdin() -> None:
+            try:
+                for raw in sys.stdin:
+                    stripped = raw.strip()
+                    if stripped == "/exit":
+                        if stop_event is not None:
+                            stop_event.set()
+                    pending.put(stripped)
+            except Exception:  # noqa: BLE001 -- closed/broken stdin is EOF
+                pass
+            finally:
+                pending.put(None)
+
+        threading.Thread(target=_read_stdin, daemon=True).start()
     while True:
-        try:
-            line = input("> ").strip()
-        except EOFError:
-            print()
-            return 0
-        except KeyboardInterrupt:
-            print()
-            continue
+        if pending is not None:
+            line = pending.get()
+            if line is None:
+                return 0
+        else:
+            try:
+                line = input("> ").strip()
+            except EOFError:
+                print()
+                return 0
+            except KeyboardInterrupt:
+                print()
+                continue
         if not line:
             continue
         elif line == "/exit":
@@ -247,11 +296,18 @@ def run_shell(argv: list[str]) -> int:
             request = ChatCompletionRequest(
                 model=model_id,
                 messages=messages,
+                max_tokens=args.max_tokens,
                 stream=True,
                 stream_options=StreamOptions(include_usage=True),
                 chat_template_kwargs={"enable_thinking": thinking},
             )
-            answer = run_turn(server_url, request, api_key, style=sys.stdout.isatty())
+            answer = run_turn(
+                server_url,
+                request,
+                api_key,
+                style=sys.stdout.isatty(),
+                stop_event=stop_event,
+            )
             # The reasoning is never sent back: the template drops it from past turns.
             if answer is not None:
                 history = [*messages, Message(role="assistant", content=answer)]

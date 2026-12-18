@@ -325,10 +325,13 @@ class TokenizeManager:
             key = (raw if isinstance(raw, str) else repr(raw), mapped)
             if key not in self.logged_effort_maps:
                 self.logged_effort_maps.add(key)
-                served = mapped if mapped is not None else "the template default"
-                logger.info(
-                    f"reasoning_effort {raw!r} is not supported by this checkpoint; using {served}"
-                )
+                if mapped is not None:
+                    effect = f"using {mapped!r}"
+                elif is_toggleable:
+                    effect = "using the thinking switch instead"
+                else:
+                    effect = "using the template default"
+                logger.info(f"reasoning_effort {raw!r} is not a gear of this checkpoint; {effect}")
             if mapped is None:
                 return without_effort
             else:

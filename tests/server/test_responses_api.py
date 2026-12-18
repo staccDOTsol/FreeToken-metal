@@ -160,12 +160,12 @@ def test_responses_return_reasoning_message_and_function_call_items(
     monkeypatch.setattr(scripted, "script", script)
     args = tiny_server_args(tiny_model_dir, tool_call_parser, reasoning_parser)
     with TestClient(create_app(args)) as client:
-        body = {"model": "tiny", "input": "What is 6 x 7?", **fields}
+        body = {"model": "tiny-model", "input": "What is 6 x 7?", **fields}
         response = client.post("/v1/responses", json=body).json()
         streamed = client.post("/v1/responses", json={**body, "stream": True})
     assert (response["object"], response["model"], response["status"]) == (
         "response",
-        "tiny",
+        "tiny-model",
         status,
     )
     assert response["id"].startswith("resp_")
@@ -184,7 +184,7 @@ def test_input_items_reach_the_chat_template(
     client: TestClient, scripted: type[ScriptedScheduler]
 ) -> None:
     body = {
-        "model": "tiny",
+        "model": "tiny-model",
         "instructions": "Be brief.",
         "input": [
             {"type": "message", "role": "developer", "content": "Use metric units."},
@@ -210,15 +210,27 @@ def test_input_items_reach_the_chat_template(
     assert "<|im_start|>tool\nSunny<|im_end|>" in prompt
 
 
-def test_cached_tokens_are_reported_when_asked(
-    tiny_model_dir: Path, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("enable_cache_report", [False, True])
+def test_cached_tokens_are_reported_by_default(
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    enable_cache_report: bool,
 ) -> None:
     monkeypatch.setattr(scripted, "cached_tokens", 5)
     with TestClient(
-        create_app(tiny_server_args(tiny_model_dir, enable_cache_report=True))
+        create_app(tiny_server_args(tiny_model_dir, enable_cache_report=enable_cache_report))
     ) as client:
-        response = client.post("/v1/responses", json={"model": "tiny", "input": "hi"}).json()
+        response = client.post("/v1/responses", json={"model": "tiny-model", "input": "hi"}).json()
     assert response["usage"]["input_tokens_details"]["cached_tokens"] == 5
+
+
+def test_unknown_model_is_rejected(client: TestClient) -> None:
+    response = client.post("/v1/responses", json={"model": "nope-model", "input": "hi"})
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert (error["type"], error["code"]) == ("invalid_request_error", "model_not_found")
+    assert "nope-model" in error["message"] and "tiny-model" in error["message"]
 
 
 def png_data_url(width: int, height: int) -> str:
@@ -252,13 +264,14 @@ def test_input_image_reaches_the_scheduler_as_the_chat_route_sends_it(
         {"type": "image_url", "image_url": {"url": image_url}},
         {"type": "text", "text": "What is it?"},
     ]
-    chat_body = {"model": "tiny", "messages": [{"role": "user", "content": chat_content}]}
+    chat_body = {"model": "tiny-model", "messages": [{"role": "user", "content": chat_content}]}
     with TestClient(create_app(tiny_server_args(tiny_model_dir))) as client:
         response = client.post(
-            "/v1/responses", json={"model": "tiny", "input": image_input(image_url)}
+            "/v1/responses", json={"model": "tiny-model", "input": image_input(image_url)}
         )
         streamed = client.post(
-            "/v1/responses", json={"model": "tiny", "input": image_input(image_url), "stream": True}
+            "/v1/responses",
+            json={"model": "tiny-model", "input": image_input(image_url), "stream": True},
         )
         chat = client.post("/v1/chat/completions", json=chat_body)
     assert response.status_code == streamed.status_code == chat.status_code == 200
@@ -279,7 +292,7 @@ def test_tool_output_image_rides_the_following_user_turn(
         {"type": "input_image", "image_url": png_data_url(64, 64)},
     ]
     body = {
-        "model": "tiny",
+        "model": "tiny-model",
         "input": [
             {"type": "message", "role": "user", "content": "Take a screenshot."},
             {"type": "function_call", "call_id": "call_1", "name": "screenshot", "arguments": "{}"},
@@ -306,7 +319,11 @@ def test_text_only_server_refuses_images_before_any_stream(
     reason = "the served model has no vision support"
     with TestClient(create_app(tiny_server_args(tiny_model_dir))) as client:
         for stream in (False, True):
-            body = {"model": "tiny", "input": image_input(png_data_url(8, 8)), "stream": stream}
+            body = {
+                "model": "tiny-model",
+                "input": image_input(png_data_url(8, 8)),
+                "stream": stream,
+            }
             response = client.post("/v1/responses", json=body)
             assert response.status_code == 400 and reason in response.json()["error"]["message"]
     assert scripted.instances[0].admitted == {}
@@ -319,21 +336,21 @@ REFUSED_CASES: list[tuple[str, str, dict[str, JsonValue] | None, int, str]] = [
     (
         "POST",
         "/v1/responses",
-        {"model": "tiny", "input": "hi", "previous_response_id": "resp_1"},
+        {"model": "tiny-model", "input": "hi", "previous_response_id": "resp_1"},
         400,
         "previous_response_id is not supported",
     ),
     (
         "POST",
         "/v1/responses",
-        {"model": "tiny", "input": "hi", "background": True},
+        {"model": "tiny-model", "input": "hi", "background": True},
         400,
         "background",
     ),
     (
         "POST",
         "/v1/responses",
-        {"model": "tiny", "input": "hi", "max_output_tokens": 0},
+        {"model": "tiny-model", "input": "hi", "max_output_tokens": 0},
         400,
         "max_output_tokens must be a positive integer",
     ),

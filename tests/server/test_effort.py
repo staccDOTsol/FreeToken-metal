@@ -273,12 +273,12 @@ def test_requested_effort_reaches_the_chat_template(
     use_template_head(tiny_model_dir, head)
     if route == "/v1/chat/completions":
         body: dict[str, JsonValue] = {
-            "model": "tiny",
+            "model": "tiny-model",
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning_effort": effort,
         }
     else:
-        body = {"model": "tiny", "input": "hi", "reasoning": {"effort": effort}}
+        body = {"model": "tiny-model", "input": "hi", "reasoning": {"effort": effort}}
     with TestClient(create_app(tiny_server_args(tiny_model_dir))) as client:
         assert client.post(route, json=body).status_code == 200
     prompt = scripted.instances[0].prompt_text(0)
@@ -425,6 +425,75 @@ def test_models_report_the_thinking_switch(
     with TestClient(create_app(tiny_server_args(tiny_model_dir))) as client:
         [card] = client.get("/v1/models").json()["data"]
     assert (card["thinking_toggleable"], card["default_thinking"]) == (toggleable, default_thinking)
+
+
+def test_default_thinking_metadata_matches_the_rendered_default(
+    tiny_model_dir: Path, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A template whose bare render closes thinking (default_state "off") must not have
+    plain output labeled reasoning_content: /v1/models, /v1/cache/status and the actual
+    default chat response agree."""
+    (tiny_model_dir / "chat_template.jinja").write_text(THINKING_PROBE_CASES[1][0])
+    with TestClient(create_app(tiny_server_args(tiny_model_dir))) as client:
+        [card] = client.get("/v1/models").json()["data"]
+        assert (card["thinking_toggleable"], card["default_thinking"]) == (True, False)
+        reasoning = client.get("/v1/cache/status").json()["geometry"]["reasoning"]
+        assert reasoning["default"] == "off"
+        monkeypatch.setattr(scripted, "script", "Plain answer.")
+        body: dict[str, JsonValue] = {
+            "model": "tiny-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        plain = client.post("/v1/chat/completions", json=body).json()["choices"][0]["message"]
+        assert plain == {"role": "assistant", "content": "Plain answer."}
+        monkeypatch.setattr(scripted, "script", "Thinking.</think>\n\nAnswer.")
+        thought = client.post(
+            "/v1/chat/completions",
+            json={**body, "chat_template_kwargs": {"enable_thinking": True}},
+        ).json()["choices"][0]["message"]
+    assert thought["reasoning_content"] == "Thinking."
+    assert thought["content"] == "Answer."
+
+
+def test_effort_with_no_effect_is_rejected(
+    tiny_model_dir: Path, scripted: type[ScriptedScheduler]
+) -> None:
+    """A template with neither an effort ladder nor a thinking toggle cannot honor a named
+    effort: return a structured 400 instead of 200 plus a silent fallback."""
+    (tiny_model_dir / "chat_template.jinja").write_text("{{ messages[0].content }}")
+    with TestClient(create_app(tiny_server_args(tiny_model_dir))) as client:
+        [card] = client.get("/v1/models").json()["data"]
+        assert (card["supported_reasoning_efforts"], card["thinking_toggleable"]) == (None, False)
+        chat = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "tiny-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "high",
+            },
+        )
+        responses = client.post(
+            "/v1/responses",
+            json={
+                "model": "tiny-model",
+                "input": "hi",
+                "reasoning": {"effort": "high"},
+            },
+        )
+    for response in (chat, responses):
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "unsupported_reasoning_effort"
+
+
+def test_responses_rejects_unknown_effort_value(client: TestClient) -> None:
+    response = client.post(
+        "/v1/responses",
+        json={"model": "tiny-model", "input": "hi", "reasoning": {"effort": "turbo"}},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "unsupported_reasoning_effort"
+    assert "reasoning.effort must be one of" in error["message"]
 
 
 @pytest.mark.skipif(MODEL_PATH is None, reason="FTMETAL_TEST_MODEL_PATH is not set")

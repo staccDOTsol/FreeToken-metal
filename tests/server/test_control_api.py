@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import dataclasses
 import http.client
+import io
 import json
 import logging
 import queue
 import struct
+import sys
 import threading
 import time
 from importlib.metadata import version
@@ -37,7 +39,10 @@ from scripted_server import (
 from tiny_model import TINY_TEXT_CONFIG
 from tiny_vl_model import QWEN_PREPROCESSOR_CONFIG, TINY_IMAGE_TOKEN_ID, TINY_VISION_CONFIG
 
-CHAT: dict[str, JsonValue] = {"model": "tiny", "messages": [{"role": "user", "content": "hi"}]}
+CHAT: dict[str, JsonValue] = {
+    "model": "tiny-model",
+    "messages": [{"role": "user", "content": "hi"}],
+}
 # prepare-stop answers loopback clients only.
 LOOPBACK_CLIENT = ("127.0.0.1", 50000)
 
@@ -111,7 +116,7 @@ def test_stats_count_requests_and_keep_the_last_pool_usage(
     with TestClient(create_app(tiny_server_args(tiny_model_dir))) as client:
         idle = client.get("/v1/stats").json()
         chat = client.post("/v1/chat/completions", json=CHAT).json()["usage"]
-        completion = client.post("/v1/completions", json={"model": "tiny", "prompt": "hi"})
+        completion = client.post("/v1/completions", json={"model": "tiny-model", "prompt": "hi"})
         # A prompt the scheduler refuses ends with an error reply, which carries no pool usage.
         monkeypatch.setattr(scripted, "max_prompt_tokens", 1)
         assert client.post("/v1/chat/completions", json=CHAT).status_code == 400
@@ -180,10 +185,10 @@ def test_stats_and_models_advertise_the_served_modalities(
 RING_CASES: list[tuple[str, dict[str, JsonValue], bool | None, bool]] = [
     ("/v1/chat/completions", CHAT, False, True),
     ("/v1/chat/completions", {**CHAT, "stream": True}, True, True),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi"}, False, False),
+    ("/v1/completions", {"model": "tiny-model", "prompt": "hi"}, False, False),
     ("/v1/messages/count_tokens", CHAT, None, False),
     ("/v1/messages", {**CHAT, "max_tokens": 64}, False, True),
-    ("/v1/responses", {"model": "tiny", "input": "hi", "stream": True}, True, True),
+    ("/v1/responses", {"model": "tiny-model", "input": "hi", "stream": True}, True, True),
     ("/generate", {"prompt": "hi", "max_tokens": 8}, True, False),
 ]
 
@@ -291,6 +296,43 @@ def get(port: int, route: str) -> JsonValue:
     return json.loads(connection.getresponse().read())
 
 
+def test_shell_bounds_a_turn_and_exits_cleanly_on_piped_stdin(
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ftmetal.cli import DEFAULT_SHELL_MAX_TOKENS
+
+    with running_server(create_app(tiny_server_args(tiny_model_dir))) as port:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("hello\n"))
+        assert ftm_main(["shell", "--server", f"http://127.0.0.1:{port}"]) == 0
+    out = capsys.readouterr().out
+    assert "The answer is 42." in out
+    params = scripted.instances[0].admitted[0][1]
+    assert params.max_tokens == DEFAULT_SHELL_MAX_TOKENS
+
+
+def test_shell_piped_exit_cancels_a_long_turn(
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(scripted, "script", "tick " * 1000)
+    monkeypatch.setattr(scripted, "step_seconds", 0.02)
+    with running_server(create_app(tiny_server_args(tiny_model_dir))) as port:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("hello\n/exit\n"))
+        started = time.monotonic()
+        assert (
+            ftm_main(["shell", "--server", f"http://127.0.0.1:{port}", "--max-tokens", "100000"])
+            == 0
+        )
+        elapsed = time.monotonic() - started
+    assert elapsed < WAIT_SECONDS
+    assert "cancelled" in capsys.readouterr().out
+
+
 def test_prepare_stop_drains_then_aborts_and_seals_the_totals(
     tiny_model_dir: Path, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -367,7 +409,7 @@ def test_request_log_writes_one_line_per_dispatched_request(
         client.post("/v1/messages/count_tokens", json=count_body)
         client.post("/generate", json=generate_body)
         # Refused by body validation: never dispatched.
-        assert client.post("/v1/chat/completions", json={"model": "tiny"}).status_code == 422
+        assert client.post("/v1/chat/completions", json={"model": "tiny-model"}).status_code == 422
     if variable is None:
         assert not log_dir.exists()
     else:

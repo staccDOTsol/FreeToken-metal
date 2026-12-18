@@ -35,6 +35,10 @@ KNOWN_REASONING_EFFORTS = tuple(EFFORT_SCALE)
 #: understands.
 OPENAI_EFFORT_TRIPLE = ("low", "medium", "high")
 
+#: The wire vocabulary OpenAI's reasoning_effort accepts: the full ladder plus
+#: DeepSeek's "off" disable synonym.
+ACCEPTED_EFFORTS = (*KNOWN_REASONING_EFFORTS, "off")
+
 #: The graded ladder served to a template that grades effort WITHOUT validating
 #: it (muse-glimmer's "Reasoning strength"). Such a template interpolates any
 #: string, so its probed ``supported`` set is the whole scale -- but the

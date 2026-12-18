@@ -32,7 +32,11 @@ PARIS_USE: Block = ("tool_use", ("get_weather", {"city": "Paris"}))
 
 
 def messages_body(content: str = "What is 6 x 7?") -> dict[str, JsonValue]:
-    return {"model": "tiny", "max_tokens": 512, "messages": [{"role": "user", "content": content}]}
+    return {
+        "model": "tiny-model",
+        "max_tokens": 512,
+        "messages": [{"role": "user", "content": content}],
+    }
 
 
 def blocks_of(content: JsonValue) -> list[Block]:
@@ -194,7 +198,11 @@ def test_messages_return_thinking_text_and_tool_use_blocks(
         body = {**messages_body(), **fields}
         message = client.post("/v1/messages", json=body).json()
         streamed = client.post("/v1/messages", json={**body, "stream": True})
-    assert (message["type"], message["role"], message["model"]) == ("message", "assistant", "tiny")
+    assert (message["type"], message["role"], message["model"]) == (
+        "message",
+        "assistant",
+        "tiny-model",
+    )
     assert message["id"].startswith("msg_")
     assert blocks_of(message["content"]) == blocks
     assert (message["stop_reason"], message.get("stop_sequence")) == (stop_reason, stop_sequence)
@@ -212,12 +220,12 @@ def test_count_tokens_counts_what_a_generation_reports(client: TestClient) -> No
 
 
 # (--enable-cache-report, usage): the scripted prompts hit 5 cached tokens, which input_tokens
-# then excludes, as Anthropic bills.
-CACHE_REPORT_CASES: list[tuple[bool, int, JsonValue]] = [(False, 0, None), (True, 5, 5)]
+# excludes, as Anthropic bills. Reported by default; the flag stays accepted for back-compat.
+CACHE_REPORT_CASES: list[tuple[bool, int, JsonValue]] = [(False, 5, 5), (True, 5, 5)]
 
 
 @pytest.mark.parametrize(("enable_cache_report", "excluded", "cache_read"), CACHE_REPORT_CASES)
-def test_usage_reports_cache_reads_when_asked(
+def test_usage_reports_cache_reads_by_default(
     tiny_model_dir: Path,
     scripted: type[ScriptedScheduler],
     monkeypatch: pytest.MonkeyPatch,
@@ -234,12 +242,31 @@ def test_usage_reports_cache_reads_when_asked(
     assert usage.get("cache_read_input_tokens") == cache_read
 
 
+@pytest.mark.parametrize("route", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_unknown_model_is_rejected_with_anthropic_error_envelope(
+    client: TestClient, route: str
+) -> None:
+    body = {"model": "nope-model", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+    response = client.post(route, json=body)
+    assert response.status_code == 404
+    payload = response.json()
+    assert payload["type"] == "error"
+    assert payload["error"]["type"] == "not_found_error"
+    assert "nope-model" in payload["error"]["message"]
+    assert "tiny-model" in payload["error"]["message"]
+
+
 # (route, request body, status code, error message fragment): Anthropic clients get every
 # error as {"type": "error", "error": {...}}.
 REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
-    ("/v1/messages", {"model": "tiny", "messages": []}, 400, "max_tokens: Field required"),
+    ("/v1/messages", {"model": "tiny-model", "messages": []}, 400, "max_tokens: Field required"),
     ("/v1/messages", {**messages_body(), "max_tokens": 0}, 400, "max_tokens must be positive"),
-    ("/v1/messages/count_tokens", {"model": "tiny", "messages": []}, 400, "at least one message"),
+    (
+        "/v1/messages/count_tokens",
+        {"model": "tiny-model", "messages": []},
+        400,
+        "at least one message",
+    ),
     (
         "/v1/messages",
         {
@@ -257,7 +284,7 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
     (
         "/v1/messages/count_tokens",
         {
-            "model": "tiny",
+            "model": "tiny-model",
             "messages": [
                 {
                     "role": "user",

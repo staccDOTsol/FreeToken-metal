@@ -96,7 +96,7 @@ CET_CALL: tuple[str, JsonValue] = ("get_time", {"zone": "CET"})
 
 
 def chat_body(content: str = "What is 6 x 7?") -> dict[str, JsonValue]:
-    return {"model": "tiny", "messages": [{"role": "user", "content": content}]}
+    return {"model": "tiny-model", "messages": [{"role": "user", "content": content}]}
 
 
 def png_base64(width: int, height: int) -> str:
@@ -112,7 +112,11 @@ def image_chat_body(image_base64: str, stream: bool = False) -> dict[str, JsonVa
         "image_url": {"url": f"data:image/png;base64,{image_base64}"},
     }
     content: list[JsonValue] = [image_part, {"type": "text", "text": "What is it?"}]
-    return {"model": "tiny", "messages": [{"role": "user", "content": content}], "stream": stream}
+    return {
+        "model": "tiny-model",
+        "messages": [{"role": "user", "content": content}],
+        "stream": stream,
+    }
 
 
 def uid_of(completion: dict[str, JsonValue]) -> int:
@@ -284,7 +288,7 @@ def test_chat_completion_counts_usage(client: TestClient, tiny_model_dir: Path) 
     response = client.post("/v1/chat/completions", json=chat_body())
     assert response.status_code == 200
     body = response.json()
-    assert body["object"] == "chat.completion" and body["model"] == "tiny"
+    assert body["object"] == "chat.completion" and body["model"] == "tiny-model"
     tokenizer = Tokenizer.from_file(str(tiny_model_dir / "tokenizer.json"))
     usage = body["usage"]
     assert usage["completion_tokens"] == len(tokenizer.encode(SCRIPT).ids) + 1
@@ -314,11 +318,15 @@ def test_streamed_chunks_follow_the_openai_format(client: TestClient) -> None:
 
 
 # (--enable-cache-report, prompt_tokens_details): the scripted prompts hit 5 cached tokens.
-CACHE_REPORT_CASES: list[tuple[bool, JsonValue]] = [(False, None), (True, {"cached_tokens": 5})]
+# Cache hits are reported by default; the flag remains accepted for back-compat.
+CACHE_REPORT_CASES: list[tuple[bool, JsonValue]] = [
+    (False, {"cached_tokens": 5}),
+    (True, {"cached_tokens": 5}),
+]
 
 
 @pytest.mark.parametrize(("enable_cache_report", "details"), CACHE_REPORT_CASES)
-def test_usage_reports_the_prefix_cache_hit_when_asked(
+def test_usage_reports_the_prefix_cache_hit_by_default(
     tiny_model_dir: Path,
     scripted: type[ScriptedScheduler],
     monkeypatch: pytest.MonkeyPatch,
@@ -331,7 +339,9 @@ def test_usage_reports_the_prefix_cache_hit_when_asked(
         usage = client.post("/v1/chat/completions", json=chat_body()).json()["usage"]
         body = {**chat_body(), "stream": True, "stream_options": {"include_usage": True}}
         events = sse_events(client.post("/v1/chat/completions", json=body).text)
-        completion = client.post("/v1/completions", json={"model": "tiny", "prompt": "hi"}).json()
+        completion = client.post(
+            "/v1/completions", json={"model": "tiny-model", "prompt": "hi"}
+        ).json()
     streamed_usage = json.loads(events[-2])["usage"]
     for reported in (usage, streamed_usage, completion["usage"]):
         assert reported.get("prompt_tokens_details") == details
@@ -376,6 +386,44 @@ def test_models_lists_the_served_model(
     # The scheduler's limit, past which a prompt is refused.
     assert card["max_model_len"] == card["context_length"] == scripted.max_prompt_tokens
     assert client.get("/v1").json() == {"status": "ok"}
+
+
+# (route, request body): every generation route rejects an unknown model id with a
+# structured 404 instead of echoing it with 200.
+UNKNOWN_MODEL_CASES: list[tuple[str, dict[str, JsonValue]]] = [
+    ("/v1/chat/completions", chat_body()),
+    ("/v1/completions", {"model": "tiny-model", "prompt": "hi"}),
+    ("/v1/responses", {"model": "tiny-model", "input": "hi"}),
+]
+
+
+@pytest.mark.parametrize(("route", "body"), UNKNOWN_MODEL_CASES)
+def test_unknown_model_is_rejected(
+    client: TestClient, route: str, body: dict[str, JsonValue]
+) -> None:
+    response = client.post(route, json={**body, "model": "nope-model"})
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert (error["code"], error["type"]) == ("model_not_found", "invalid_request_error")
+    assert error.get("param") in (None, "model")
+    assert "nope-model" in error["message"] and "tiny-model" in error["message"]
+
+
+def test_the_checkpoint_path_is_accepted_as_the_model(
+    client: TestClient, tiny_model_dir: Path
+) -> None:
+    response = client.post(
+        "/v1/chat/completions", json={**chat_body(), "model": str(tiny_model_dir)}
+    )
+    assert response.status_code == 200
+    assert response.json()["model"] == str(tiny_model_dir)
+
+
+def test_missing_model_is_still_rejected(client: TestClient) -> None:
+    response = client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}
+    )
+    assert response.status_code == 422
 
 
 # (request fields, the end of the rendered prompt): how a request turns thinking on or off.
@@ -429,7 +477,7 @@ def test_request_failures_surface_as_errors(
     client: TestClient, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     out_of_order = {
-        "model": "tiny",
+        "model": "tiny-model",
         "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "late"}],
     }
     for stream in (False, True):
@@ -476,7 +524,7 @@ def test_completion_returns_the_raw_text(
     prompt_tokens: int,
     completion_tokens: int,
 ) -> None:
-    response = client.post("/v1/completions", json={"model": "tiny", **body})
+    response = client.post("/v1/completions", json={"model": "tiny-model", **body})
     assert response.status_code == 200
     completion = response.json()
     assert completion["object"] == "text_completion" and completion["id"].startswith("cmpl-")
@@ -493,7 +541,7 @@ def test_completion_returns_the_raw_text(
 
 def test_streamed_completion_chunks_carry_the_raw_text(client: TestClient) -> None:
     body = {
-        "model": "tiny",
+        "model": "tiny-model",
         "prompt": "hi",
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -535,7 +583,7 @@ def test_generate_streams_the_raw_text_sampled_greedily(
 # (route, request body, the end of the prompt a next turn does not share)
 REUSE_CASES: list[tuple[str, dict[str, JsonValue], str]] = [
     ("/v1/chat/completions", chat_body("hi"), "<|im_start|>assistant\n<think>\n"),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi", "max_tokens": 4}, ""),
+    ("/v1/completions", {"model": "tiny-model", "prompt": "hi", "max_tokens": 4}, ""),
     ("/generate", {"prompt": "hi", "max_tokens": 4}, ""),
 ]
 
@@ -577,25 +625,35 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
     ),
     ("/v1/chat/completions", {**chat_body(), "thinking": {"type": "on"}}, 400, "thinking.type"),
     ("/v1/chat/completions", {**chat_body(), "max_tokens": 0}, 400, "max_tokens must be at least"),
-    ("/v1/chat/completions", {"model": "tiny", "messages": []}, 400, "No messages provided"),
-    ("/v1/chat/completions", {"model": "tiny"}, 422, "messages"),
-    ("/v1/completions", {"model": "tiny", "prompt": [1, 2, 3]}, 400, "token-id prompt"),
-    ("/v1/completions", {"model": "tiny", "prompt": [[1, 2], [3]]}, 400, "token-id prompt"),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi", "echo": True}, 400, "echo is not"),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi", "logprobs": 1}, 400, "logprobs is not"),
+    ("/v1/chat/completions", {"model": "tiny-model", "messages": []}, 400, "No messages provided"),
+    ("/v1/chat/completions", {"model": "tiny-model"}, 422, "messages"),
+    ("/v1/completions", {"model": "tiny-model", "prompt": [1, 2, 3]}, 400, "token-id prompt"),
+    ("/v1/completions", {"model": "tiny-model", "prompt": [[1, 2], [3]]}, 400, "token-id prompt"),
+    ("/v1/completions", {"model": "tiny-model", "prompt": "hi", "echo": True}, 400, "echo is not"),
     (
         "/v1/completions",
-        {"model": "tiny", "prompt": ["a", "b"], "stream": True},
+        {"model": "tiny-model", "prompt": "hi", "logprobs": 1},
+        400,
+        "logprobs is not",
+    ),
+    (
+        "/v1/completions",
+        {"model": "tiny-model", "prompt": ["a", "b"], "stream": True},
         400,
         "only support a single text prompt",
     ),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi", "max_tokens": 0}, 400, "max_tokens"),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi", "n": 2}, 400, '"param":"n"'),
-    ("/v1/completions", {"model": "tiny", "prompt": []}, 400, "prompt must not be empty"),
+    (
+        "/v1/completions",
+        {"model": "tiny-model", "prompt": "hi", "max_tokens": 0},
+        400,
+        "max_tokens",
+    ),
+    ("/v1/completions", {"model": "tiny-model", "prompt": "hi", "n": 2}, 400, '"param":"n"'),
+    ("/v1/completions", {"model": "tiny-model", "prompt": []}, 400, "prompt must not be empty"),
     ("/v1/chat/completions", {**chat_body(), "presence_penalty": 2.5}, 422, "presence_penalty"),
     (
         "/v1/completions",
-        {"model": "tiny", "prompt": "hi", "frequency_penalty": -3},
+        {"model": "tiny-model", "prompt": "hi", "frequency_penalty": -3},
         422,
         "frequency",
     ),
@@ -640,8 +698,8 @@ def test_api_key_guards_every_route_but_health(
 # (route, request body, the reply's completion tokens)
 TIMINGS_CASES: list[tuple[str, dict[str, JsonValue], int]] = [
     ("/v1/chat/completions", chat_body(), SCRIPT_TOKENS),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi", "max_tokens": 3}, 3),
-    ("/v1/responses", {"model": "tiny", "input": "hi"}, SCRIPT_TOKENS),
+    ("/v1/completions", {"model": "tiny-model", "prompt": "hi", "max_tokens": 3}, 3),
+    ("/v1/responses", {"model": "tiny-model", "input": "hi"}, SCRIPT_TOKENS),
 ]
 
 
@@ -761,7 +819,7 @@ def test_image_reaches_the_scheduler_as_its_expanded_span(
     }
     content: list[JsonValue] = [image_block, {"type": "text", "text": "What is it?"}]
     messages_body: dict[str, JsonValue] = {
-        "model": "tiny",
+        "model": "tiny-model",
         "max_tokens": 16,
         "messages": [{"role": "user", "content": content}],
     }
@@ -800,7 +858,7 @@ def test_raw_prompt_failures_surface_as_errors(
     client: TestClient, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(scripted, "max_prompt_tokens", 4)
-    body = {"model": "tiny", "prompt": "a long prompt"}
+    body = {"model": "tiny-model", "prompt": "a long prompt"}
     rejected = client.post("/v1/completions", json=body)
     assert rejected.status_code == 400
     assert rejected.json()["error"]["message"] == "prompt is too long: 13 tokens"
@@ -830,9 +888,9 @@ def test_a_dead_engine_fails_its_requests_and_refuses_new_ones(
 # (route, streamed request body): every protocol aborts a stream its client drops.
 DISCONNECT_CASES: list[tuple[str, dict[str, JsonValue]]] = [
     ("/v1/chat/completions", {**chat_body(), "stream": True}),
-    ("/v1/completions", {"model": "tiny", "prompt": "hi", "stream": True}),
+    ("/v1/completions", {"model": "tiny-model", "prompt": "hi", "stream": True}),
     ("/v1/messages", {**chat_body(), "max_tokens": 10000, "stream": True}),
-    ("/v1/responses", {"model": "tiny", "input": "hi", "stream": True}),
+    ("/v1/responses", {"model": "tiny-model", "input": "hi", "stream": True}),
     ("/generate", {"prompt": "hi", "max_tokens": 10000}),
 ]
 

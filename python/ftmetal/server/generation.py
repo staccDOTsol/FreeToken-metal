@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ftmetal.core import SamplingParams
+from ftmetal.effort import DISABLE_EFFORTS, quantize_effort
 from ftmetal.inline_system import InlineSystemError
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
@@ -145,6 +146,53 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+
+
+def served_model_name(state: Any) -> str:
+    """The model id this server advertises in /v1/models and /health."""
+    config = getattr(state, "config", None)
+    return getattr(config, "served_model_name", None) or getattr(config, "model_path", "")
+
+
+def model_id_known(state: Any, model: Any) -> bool:
+    """Whether ``model`` names the single served checkpoint: its advertised id or its
+    checkpoint path. Clients that echo the id from /v1/models, or pass --model, match."""
+    if not isinstance(model, str) or not model:
+        return False
+    config = getattr(state, "config", None)
+    allowed = {served_model_name(state)}
+    path = getattr(config, "model_path", None)
+    if isinstance(path, str) and path:
+        allowed.add(path)
+    return model in allowed
+
+
+def effort_supported_by_checkpoint(profile: Any, effort: str) -> bool:
+    """Whether a request effort has an effect this checkpoint honors: a disable effort
+    always maps to thinking off, a graded vocabulary accepts its names (or a name close
+    enough to quantize), and a template with a thinking toggle accepts any non-disable
+    effort as "thinking on". A template with neither control would silently ignore it."""
+    if effort in DISABLE_EFFORTS:
+        return True
+    if profile.efforts.consumes_effort:
+        return quantize_effort(effort, profile.efforts) is not None
+    return bool(profile.toggleable)
+
+
+async def unsupported_effort(state: Any, effort: str | None) -> bool:
+    """True when the checkpoint is known and cannot honor this effort value. Falls back
+    to accepting the global vocabulary when the frontend tokenizer cannot be probed."""
+    if not effort:
+        return False
+    build = getattr(state, "frontend_tokenizer", None)
+    if build is None:
+        return False
+    try:
+        manager = await asyncio.to_thread(build)
+        profile = await asyncio.to_thread(manager.thinking_profile)
+    except Exception:  # noqa: BLE001 -- metadata only; never reject on a probe failure
+        return False
+    return not effort_supported_by_checkpoint(profile, effort)
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -447,22 +495,39 @@ async def prerender_error(spec: GenSpec, state: Any) -> GenerationError | None:
     return None
 
 
+def _rendered_thinking_defaults_on(state: Any, spec: GenSpec) -> bool:
+    """Whether the prompt actually opens a thinking block: explicit toggle/effort
+    kwargs win, otherwise the chat template's probed default state decides. A template
+    whose bare render closes thinking (default_state "off") must not have its plain
+    output labeled reasoning_content just because a reasoning parser is configured."""
+    manager = state.frontend_tokenizer()
+    rendered = manager.sanitize_effort(spec.chat_template_kwargs or {})
+    if rendered.get("enable_thinking") is False:
+        return False
+    if rendered.get("enable_thinking") is True:
+        return True
+    if rendered.get("thinking") is True:
+        return True
+    if rendered.get("thinking_mode") == "enabled":
+        return True
+    if rendered.get("thinking_mode") == "disabled":
+        return False
+    return manager.thinking_profile().default_state != "off"
+
+
 def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     """Build a reasoning parser for this generation, or None if the server has no
     reasoning parser configured. ``force_reasoning`` matches the encode-side
     thinking mode so chat-mode content is never mislabeled as reasoning."""
     parser_name = getattr(state.config, "reasoning_parser", None)
     if parser_name == "qwen3":
-        # The qwen3 chat template opens an implicit <think> (thinking on) unless
-        # enable_thinking is false, so the model emits only the closing </think>. Mirror the
-        # kwargs the prompt is rendered with (an effort can turn the toggle off), else the
-        # chain-of-thought leaks into content.
-        rendered = state.frontend_tokenizer().sanitize_effort(spec.chat_template_kwargs or {})
-        force_reasoning = rendered.get("enable_thinking") is not False
+        # The qwen3 family's template either opens <think> by default or closes it unless
+        # enable_thinking is true; mirror the rendered kwargs and the probed default so
+        # chain-of-thought never leaks into content and plain chat is not labeled reasoning.
+        force_reasoning = _rendered_thinking_defaults_on(state, spec)
     elif parser_name == "glm":
-        # GLM's template honors enable_thinking (default on) even with tools; the
-        # generic fallback would force thinking and mislabel disabled output as reasoning.
-        force_reasoning = (spec.chat_template_kwargs or {}).get("enable_thinking") is not False
+        # GLM's template honors enable_thinking; mirror the rendered switch and default.
+        force_reasoning = _rendered_thinking_defaults_on(state, spec)
     elif parser_name == "gemma4":
         # Gemma4 defaults thinking off even when tools are present: its template injects an
         # empty thought channel before generation. Do not let Codex tool definitions make all

@@ -21,7 +21,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ftmetal.core import SamplingParams
-from ftmetal.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
+from ftmetal.effort import ACCEPTED_EFFORTS, EFFORT_SCALE
 from ftmetal.message.tokenizer import TokenizeMsg
 
 from .api_models import (
@@ -45,17 +45,20 @@ from .generation import (
     ToolCallStart,
     generate_events,
     generate_full,
+    model_id_known,
     prerender_error,
     render_messages,
     resolve_sampling,
+    served_model_name,
     submit_generation,
     timings_block,
+    unsupported_effort,
 )
 from .request_logger import log_request
 
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
-_ACCEPTED_EFFORTS = (*KNOWN_REASONING_EFFORTS, "off")
+_ACCEPTED_EFFORTS = ACCEPTED_EFFORTS
 
 
 def _thinking_type(req: Any) -> str | None:
@@ -137,6 +140,8 @@ def register_openai_routes(
         state = get_state()
         if (gate := _maintenance_gate(state)) is not None:
             return gate
+        if (bad_model := _unknown_model_response(req.model, state)) is not None:
+            return bad_model
         return await handle_chat_completion(req, request, state, get_model_sampling())
 
     @app.post("/v1/completions")
@@ -145,6 +150,8 @@ def register_openai_routes(
         state = get_state()
         if (gate := _maintenance_gate(state)) is not None:
             return gate
+        if (bad_model := _unknown_model_response(req.model, state)) is not None:
+            return bad_model
         return await handle_completion(req, request, state, get_model_sampling())
 
     @app.get("/v1/models")
@@ -197,6 +204,13 @@ async def handle_chat_completion(
             f"reasoning_effort must be one of {', '.join(_ACCEPTED_EFFORTS)}; "
             f"got {req.reasoning_effort!r}",
             param="reasoning_effort",
+        )
+    if effort and await unsupported_effort(state, effort):
+        return create_error_response(
+            f"reasoning_effort {effort!r} is not supported by the served checkpoint "
+            f"({served_model_name(state)!r}); omit it or use one of its thinking controls",
+            param="reasoning_effort",
+            code="unsupported_reasoning_effort",
         )
     if isinstance(req.thinking, dict):
         thinking_type = req.thinking.get("type")
@@ -676,6 +690,18 @@ def create_error_response(
     )
 
 
+def _unknown_model_response(model: str, state: Any) -> JSONResponse | None:
+    if model_id_known(state, model):
+        return None
+    served = served_model_name(state)
+    return create_error_response(
+        f"model {model!r} not found; the served model is {served!r}",
+        status_code=404,
+        param="model",
+        code="model_not_found",
+    )
+
+
 def _resolve_sampling(
     req: ChatCompletionRequest | CompletionRequest,
     model_sampling: dict[str, Any],
@@ -772,8 +798,10 @@ def _sse(payload: dict[str, Any]) -> bytes:
 
 
 def _reported_cached(state: Any, cached_tokens: int) -> int:
-    """The prefix-cache hit to report; 0 unless --enable-cache-report is set."""
-    return cached_tokens if getattr(state.config, "enable_cache_report", False) else 0
+    """The prefix-cache hit to report. Always visible in standard usage fields when
+    nonzero; --enable-cache-report stays accepted for CLI back-compat (it used to gate
+    this field)."""
+    return cached_tokens
 
 
 def _reported_usage(state: Any, usage: GenUsage) -> dict[str, Any]:
@@ -869,4 +897,4 @@ async def _thinking_switch_fields(state: Any) -> tuple[bool | None, bool | None]
 
 
 def _served_model_name(state: Any) -> str:
-    return getattr(state.config, "served_model_name", None) or state.config.model_path
+    return served_model_name(state)
